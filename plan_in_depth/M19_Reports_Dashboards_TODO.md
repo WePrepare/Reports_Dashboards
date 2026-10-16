@@ -1,5 +1,9 @@
 # M19 — TODO · Reports, Evidence Ledger & Dashboards
 
+> **Completion: 0%** — 0 of 21 functional requirements met. **No repository.** The spec is written and, for several modules, reviewed; nothing is built. The requirement count is the spec's own, so this is a measure of scope ahead rather than of progress behind.
+>
+> _Method: `(met + ½ × partial) ÷ total`, counted from the spec, 2026-08-28. One measure applied the same way to all nineteen modules so they compare; it counts requirements, not screens or gates._
+
 Task list for taking **M19 — Reports, Evidence Ledger & Dashboards** to 100% of [M19_Reports_Dashboards.md](M19_Reports_Dashboards.md).
 
 > **This is the branch that holds the plan.** The `todo` branch carries the
