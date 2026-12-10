@@ -14,7 +14,7 @@ from typing import Any
 
 from ai_core.db import get_session
 from ai_core.guard import candidate_guard
-from ai_core.identity import Principal
+from ai_core.identity import Principal, Role
 from ai_core.service import require_service
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -56,6 +56,10 @@ def get_audio_signer() -> evidence_mod.AudioSigner | None:
     return None
 
 
+def _is_admin(principal: Principal | None) -> bool:
+    return principal is not None and principal.role is Role.admin
+
+
 class LedgerEntryOut(BaseModel):
     id: uuid.UUID
     session_id: uuid.UUID
@@ -63,6 +67,7 @@ class LedgerEntryOut(BaseModel):
     claim_kind: str
     claim_key: str
     value: float | str | None
+    disposition: str | None
     versions: dict
     computed_at: str
     superseded_by: uuid.UUID | None
@@ -76,6 +81,7 @@ def _out(row: LedgerRow) -> LedgerEntryOut:
         claim_kind=row.claim_kind,
         claim_key=row.claim_key,
         value=row.value_num if row.value_num is not None else row.value_text,
+        disposition=row.disposition,
         versions=row.versions,
         computed_at=row.computed_at.isoformat(),
         superseded_by=row.superseded_by,
@@ -107,6 +113,12 @@ def ingest_m13(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
     return adapters.ingest_m13(db, batch.entries).as_dict()
 
 
+@router.post("/ledger/ingest/m12", dependencies=[Depends(require_service)])
+def ingest_m12(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
+    """M12's delivery signals, each with its disposition. Replay-safe, per-entry results."""
+    return adapters.ingest_m12(db, batch.entries).as_dict()
+
+
 @router.post("/ledger/backfill/m13", dependencies=[Depends(require_service)])
 def backfill_m13(req: BackfillRequest, db: Session = Depends(get_session)) -> dict:
     """Pull one turn from M13 (the catch-up path for evaluations made before M19 ran)."""
@@ -121,8 +133,11 @@ def read_session(
     session_id: uuid.UUID,
     claim_kind: str | None = Query(default=None),
     db: Session = Depends(get_session),
+    principal: Principal | None = Depends(enforce_access),
 ) -> list[LedgerEntryOut]:
-    rows = ledger.for_session(db, session_id, claim_kind)
+    rows = ledger.for_session(
+        db, session_id, claim_kind, include_diagnostic=_is_admin(principal)
+    )
     if not rows:
         raise HTTPException(status_code=404, detail="No ledger entries for this session.")
     return [_out(r) for r in rows]
@@ -137,8 +152,9 @@ def read_evidence(
     db: Session = Depends(get_session),
     store: Any = Depends(get_store),
     signer: evidence_mod.AudioSigner | None = Depends(get_audio_signer),
+    principal: Principal | None = Depends(enforce_access),
 ) -> list[evidence_mod.ResolvedEvidence]:
     row = db.get(LedgerRow, entry_id)
-    if row is None:
+    if row is None or (row.disposition == "diagnostic" and not _is_admin(principal)):
         raise HTTPException(status_code=404, detail="No such ledger entry.")
     return evidence_mod.resolve_entry(row, store, signer)

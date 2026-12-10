@@ -69,6 +69,7 @@ def make_entry(
     artifact_type: str = "transcript",
     key: str = "depth",
     kind: str = "dimension_score",
+    disposition: str | None = None,
 ) -> LedgerEntryIn:
     candidate = candidate or uuid.uuid4()
     session = session or uuid.uuid4()
@@ -94,6 +95,7 @@ def make_entry(
         claim_kind=kind,  # type: ignore[arg-type]
         claim_key=key,
         value=value,
+        disposition=disposition,  # type: ignore[arg-type]
         evidence=[ref],
         versions=VersionStamp(rubric_version="v2.0", code_sha="abc123"),
     )

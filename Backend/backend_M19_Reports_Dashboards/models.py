@@ -34,6 +34,7 @@ IMMUTABLE_COLUMNS = (
     "claim_key",
     "value_num",
     "value_text",
+    "disposition",
     "evidence",
     "versions",
     "computed_at",
@@ -51,6 +52,8 @@ class LedgerRow(SQLModel, table=True):
     claim_key: str
     value_num: float | None = None
     value_text: str | None = None
+    #: delivery_signal only: scored / coaching / diagnostic / suppressed (M12 FR-12.9).
+    disposition: str | None = None
     evidence: list = Field(sa_column=Column(JSON, nullable=False))
     versions: dict = Field(sa_column=Column(JSON, nullable=False))
     computed_at: datetime

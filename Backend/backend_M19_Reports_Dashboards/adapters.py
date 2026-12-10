@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import httpx
@@ -38,6 +39,9 @@ from .ledger import LedgerEntryIn
 #: Namespace for ids derived from M13 deliveries. Never change it: a changed
 #: namespace turns every replay into a second answer.
 M13_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000019")
+
+#: Same rule as M13_NAMESPACE: never change it.
+M12_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000012")
 
 M13_DEFAULT_URL = "http://127.0.0.1:8113"
 
@@ -64,34 +68,61 @@ class IngestResult:
         }
 
 
-def m13_entry_id(entry: LedgerEntryIn) -> uuid.UUID:
+def _entry_id(namespace: uuid.UUID, entry: LedgerEntryIn) -> uuid.UUID:
     versions = json.dumps(entry.versions.model_dump(mode="json"), sort_keys=True)
-    anchor = "|".join(
-        [
-            str(entry.session_id),
-            str(entry.turn_id or ""),
-            entry.claim_kind,
-            entry.claim_key,
-            repr(entry.value),
-            versions,
-            entry.computed_at.isoformat() if entry.computed_at else "",
-        ]
-    )
-    return uuid.uuid5(M13_NAMESPACE, anchor)
+    parts = [
+        str(entry.session_id),
+        str(entry.turn_id or ""),
+        entry.claim_kind,
+        entry.claim_key,
+        repr(entry.value),
+        versions,
+        entry.computed_at.isoformat() if entry.computed_at else "",
+    ]
+    if entry.disposition:  # only when set, so M13's ids are unchanged by M12's arrival
+        parts.append(entry.disposition)
+    return uuid.uuid5(namespace, "|".join(parts))
+
+
+def m13_entry_id(entry: LedgerEntryIn) -> uuid.UUID:
+    return _entry_id(M13_NAMESPACE, entry)
+
+
+def m12_entry_id(entry: LedgerEntryIn) -> uuid.UUID:
+    return _entry_id(M12_NAMESPACE, entry)
 
 
 def _why(raw: dict, exc: ValidationError) -> str:
     if not raw.get("evidence"):
         return (
-            "no evidence: the score carries no spans (a dimension with evidence_required "
-            "false), and the ledger does not store a number it cannot trace"
+            "no evidence: the entry carries no spans or artifact, and the ledger does not "
+            "store a number it cannot trace"
         )
     first = exc.errors()[0]
     return f"{'.'.join(str(p) for p in first['loc'])}: {first['msg']}"
 
 
-def ingest_m13(db: Session, raw_entries: list[dict]) -> IngestResult:
-    """Store M13's `ledger_entries(...)` output. Idempotent; per-entry failures."""
+def _unchanged(current: ledger.LedgerRow, entry: LedgerEntryIn) -> bool:
+    value_same = (
+        current.value_text == entry.value
+        if isinstance(entry.value, str)
+        else current.value_num == entry.value and current.value_text is None
+    )
+    return (
+        value_same
+        and current.disposition == entry.disposition
+        and current.versions == entry.versions.model_dump(mode="json")
+    )
+
+
+def _ingest(
+    db: Session,
+    raw_entries: list[dict],
+    *,
+    kind: str,
+    namespace: uuid.UUID,
+    check: Callable[[LedgerEntryIn], str | None] = lambda _e: None,
+) -> IngestResult:
     result = IngestResult()
     for index, raw in enumerate(raw_entries):
         try:
@@ -99,13 +130,17 @@ def ingest_m13(db: Session, raw_entries: list[dict]) -> IngestResult:
         except ValidationError as exc:
             result.rejected.append(Rejection(index, _why(raw, exc)))
             continue
-        if entry.claim_kind != "dimension_score":
+        if entry.claim_kind != kind:
             result.rejected.append(
-                Rejection(index, f"M13 writes dimension_score only, not {entry.claim_kind}")
+                Rejection(index, f"this channel writes {kind} only, not {entry.claim_kind}")
             )
             continue
+        problem = check(entry)
+        if problem:
+            result.rejected.append(Rejection(index, problem))
+            continue
 
-        entry = entry.model_copy(update={"id": m13_entry_id(entry)})
+        entry = entry.model_copy(update={"id": _entry_id(namespace, entry)})
         if db.get(ledger.LedgerRow, entry.id) is not None:
             result.unchanged += 1
             continue
@@ -117,10 +152,7 @@ def ingest_m13(db: Session, raw_entries: list[dict]) -> IngestResult:
             if current is None:
                 ledger.append(db, entry)
                 result.appended += 1
-            elif (
-                current.value_num == entry.value
-                and current.versions == entry.versions.model_dump(mode="json")
-            ):
+            elif _unchanged(current, entry):
                 result.unchanged += 1  # re-evaluated to the same answer
             else:
                 ledger.supersede(db, current.id, entry)
@@ -132,6 +164,85 @@ def ingest_m13(db: Session, raw_entries: list[dict]) -> IngestResult:
             db.rollback()
             result.rejected.append(Rejection(index, str(exc)))
     return result
+
+
+def ingest_m13(db: Session, raw_entries: list[dict]) -> IngestResult:
+    """Store M13's `ledger_entries(...)` output. Idempotent; per-entry failures."""
+    return _ingest(db, raw_entries, kind="dimension_score", namespace=M13_NAMESPACE)
+
+
+def _m12_check(entry: LedgerEntryIn) -> str | None:
+    # A delivery number is only comparable within an extractor version window
+    # (M12 EC-12.13), so an entry that cannot say which extractors made it is
+    # an entry that cannot be trended honestly.
+    if not entry.versions.extractor_versions:
+        return "versions.extractor_versions is required for a delivery_signal"
+    return None
+
+
+def ingest_m12(db: Session, raw_entries: list[dict]) -> IngestResult:
+    """Store M12's delivery signals, each with the disposition M12's validity gate gave it.
+
+    The disposition is the point. `scored` may reach a number a student is
+    shown; `coaching` is an observation, never points; `diagnostic` is internal
+    and the ledger will not serve it to a student; `suppressed` carries the
+    reason it could not be measured, and no number. None of that is decided
+    here — M12 decides, the ledger refuses to lose it.
+    """
+    return _ingest(
+        db, raw_entries, kind="delivery_signal", namespace=M12_NAMESPACE, check=_m12_check
+    )
+
+
+def fused_to_entries(
+    fused: dict,
+    *,
+    candidate_id: uuid.UUID,
+    session_id: uuid.UUID,
+    turn_id: uuid.UUID | None,
+    evidence: list[dict],
+    versions: dict,
+    computed_at: str | None = None,
+) -> list[dict]:
+    """M12's `FusedAssessment` (spec §5) as ledger entries.
+
+    `FusedAssessment` names no session, candidate or artifact, so the caller
+    supplies them — and the `evidence` (a ref to the audio/video artifact the
+    assessment was computed from). One entry per sub-score, carrying its
+    disposition (a sub-score with none is treated as `diagnostic`: unlabelled
+    is not scoreable), and one `suppressed` entry per suppressed channel
+    carrying M12's reason.
+    """
+    base = {
+        "candidate_id": str(candidate_id),
+        "session_id": str(session_id),
+        "turn_id": str(turn_id) if turn_id else None,
+        "claim_kind": "delivery_signal",
+        "evidence": evidence,
+        "versions": versions,
+        "computed_at": computed_at,
+    }
+    dispositions = fused.get("dispositions") or {}
+    entries = [
+        {
+            **base,
+            "claim_key": f"delivery.{key}",
+            "value": float(value),
+            "disposition": dispositions.get(key, "diagnostic"),
+        }
+        for key, value in (fused.get("delivery_subscores") or fused.get("subscores") or {}).items()
+    ]
+    reasons = fused.get("suppression_reasons") or {}
+    entries += [
+        {
+            **base,
+            "claim_key": f"channel.{channel}",
+            "value": reasons.get(channel) or "not measured",
+            "disposition": "suppressed",
+        }
+        for channel in fused.get("suppressed_channels") or []
+    ]
+    return entries
 
 
 def m13_base_url() -> str:

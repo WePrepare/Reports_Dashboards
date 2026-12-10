@@ -18,7 +18,7 @@ from typing import Literal
 from ai_core.evidence import EvidenceRef
 from ai_core.versions import VersionStamp
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import delete, event
+from sqlalchemy import delete, event, or_
 from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import Session, select
 
@@ -34,6 +34,9 @@ ClaimKind = Literal[
     "oa_score",
     "gd_metric",
 ]
+
+
+Disposition = Literal["scored", "coaching", "diagnostic", "suppressed"]
 
 
 class LedgerError(ValueError):
@@ -57,9 +60,28 @@ class LedgerEntryIn(BaseModel):
     claim_kind: ClaimKind
     claim_key: str = Field(min_length=1)
     value: float | str | None = None
+    #: M12's validity gate, carried through so it stays enforceable here. Required
+    #: for delivery_signal and forbidden elsewhere.
+    disposition: Disposition | None = None
     evidence: list[EvidenceRef] = Field(min_length=1)
     versions: VersionStamp
     computed_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _disposition_matches_the_claim(self) -> LedgerEntryIn:
+        if self.claim_kind == "delivery_signal":
+            if self.disposition is None:
+                raise ValueError("a delivery_signal needs a disposition")
+            numeric = isinstance(self.value, int | float) and not isinstance(self.value, bool)
+            if self.disposition == "scored" and not numeric:
+                raise ValueError("a scored signal needs a numeric value")
+            if self.disposition == "suppressed" and not (
+                isinstance(self.value, str) and self.value.strip()
+            ):
+                raise ValueError("a suppressed signal carries its reason, as text, and no number")
+        elif self.disposition is not None:
+            raise ValueError(f"disposition applies to delivery_signal, not {self.claim_kind}")
+        return self
 
     @model_validator(mode="after")
     def _refs_belong_to_the_session(self) -> LedgerEntryIn:
@@ -84,6 +106,7 @@ def _row(entry: LedgerEntryIn) -> LedgerRow:
         claim_key=entry.claim_key,
         value_num=float(value) if isinstance(value, int | float) else None,
         value_text=value if isinstance(value, str) else None,
+        disposition=entry.disposition,
         evidence=[ref.model_dump(mode="json") for ref in entry.evidence],
         versions=entry.versions.model_dump(mode="json"),
         computed_at=entry.computed_at or datetime.now(UTC),
@@ -129,13 +152,25 @@ def supersede(db: Session, old_id: uuid.UUID, entry: LedgerEntryIn) -> LedgerRow
 
 
 def for_session(
-    db: Session, session_id: uuid.UUID, claim_kind: str | None = None
+    db: Session,
+    session_id: uuid.UUID,
+    claim_kind: str | None = None,
+    *,
+    include_diagnostic: bool = False,
 ) -> list[LedgerRow]:
-    """Current (not superseded) entries for a session, oldest first."""
+    """Current (not superseded) entries for a session, oldest first.
+
+    `diagnostic` signals are internal (M12 §6.8) and are left out unless asked
+    for, so a surface that forgets to filter still cannot show one.
+    """
     stmt = select(LedgerRow).where(
         LedgerRow.session_id == session_id,
         LedgerRow.superseded_by == None,  # noqa: E711 - SQL IS NULL
     )
+    if not include_diagnostic:
+        stmt = stmt.where(
+            or_(LedgerRow.disposition == None, LedgerRow.disposition != "diagnostic")  # noqa: E711
+        )
     if claim_kind:
         stmt = stmt.where(LedgerRow.claim_kind == claim_kind)
     return list(db.exec(stmt.order_by(LedgerRow.computed_at)).all())
