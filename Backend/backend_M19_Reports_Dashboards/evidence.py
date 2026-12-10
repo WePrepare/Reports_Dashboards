@@ -86,9 +86,26 @@ def resolve_ref(
     return ResolvedEvidence(state="unavailable", note=EVIDENCE_GONE, detail=resolution.detail)
 
 
+def resolve_integrity(raw: dict) -> ResolvedEvidence:
+    """M18 evidence is a description of a window, with nothing to check it against.
+
+    Said as such: `text_only`, never `resolved`, so nothing downstream can mistake
+    it for a verified quote.
+    """
+    return ResolvedEvidence(
+        state="text_only",
+        quote=raw["description"],
+        t_ms=raw["t_start_ms"],
+        note="Recorded by integrity monitoring; not independently checkable here.",
+        detail=f"integrity evidence ({raw['kind']}), no checksum",
+    )
+
+
 def resolve_entry(
     row: LedgerRow, store: ArtifactStore, sign_audio: AudioSigner | None = None
 ) -> list[ResolvedEvidence]:
+    if row.claim_kind == "integrity_signal":
+        return [resolve_integrity(raw) for raw in row.evidence]
     return [
         resolve_ref(EvidenceRef.model_validate(raw), store, sign_audio) for raw in row.evidence
     ]

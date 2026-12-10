@@ -77,7 +77,7 @@ def test_score_without_evidence_is_rejected_with_a_reason(db: Session, store: Di
 
 def test_non_dimension_claims_are_rejected(db: Session, store: DictStore) -> None:
     payload = m13_payload(store, keys=("depth",))
-    payload[0]["claim_kind"] = "integrity_signal"
+    payload[0]["claim_kind"] = "coverage"
     r = adapters.ingest_m13(db, payload)
     assert r.appended == 0 and "dimension_score only" in r.rejected[0].reason
 

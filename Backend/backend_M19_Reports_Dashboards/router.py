@@ -68,6 +68,7 @@ class LedgerEntryOut(BaseModel):
     claim_key: str
     value: float | str | None
     disposition: str | None
+    meta: dict | None
     versions: dict
     computed_at: str
     superseded_by: uuid.UUID | None
@@ -82,6 +83,7 @@ def _out(row: LedgerRow) -> LedgerEntryOut:
         claim_key=row.claim_key,
         value=row.value_num if row.value_num is not None else row.value_text,
         disposition=row.disposition,
+        meta=row.meta,
         versions=row.versions,
         computed_at=row.computed_at.isoformat(),
         superseded_by=row.superseded_by,
@@ -119,6 +121,13 @@ class M06Report(BaseModel):
     versions: dict | None = None
 
 
+class M18Integrity(BaseModel):
+    integrity: dict
+    candidate_id: uuid.UUID
+    appeals: list[dict] | None = None
+    versions: dict | None = None
+
+
 class M06Backfill(BaseModel):
     session_id: uuid.UUID
     candidate_id: uuid.UUID
@@ -134,6 +143,18 @@ def ingest_m13(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
 def ingest_m12(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
     """M12's delivery signals, each with its disposition. Replay-safe, per-entry results."""
     return adapters.ingest_m12(db, batch.entries).as_dict()
+
+
+@router.post("/ledger/ingest/m18", dependencies=[Depends(require_service)])
+def ingest_m18(body: M18Integrity, db: Session = Depends(get_session)) -> dict:
+    """An M18 SessionIntegrity (and its appeals) as integrity_signal entries."""
+    return adapters.ingest_m18(
+        db,
+        body.integrity,
+        candidate_id=body.candidate_id,
+        appeals=body.appeals,
+        versions=body.versions,
+    ).as_dict()
 
 
 @router.post("/ledger/ingest/m06", dependencies=[Depends(require_service)])

@@ -53,6 +53,8 @@ M06_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000006")
 
 M06_DEFAULT_URL = "http://127.0.0.1:8106"
 
+M18_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000018")
+
 M13_DEFAULT_URL = "http://127.0.0.1:8113"
 
 
@@ -100,6 +102,8 @@ def _entry_id(namespace: uuid.UUID, entry: LedgerEntryIn) -> uuid.UUID:
     ]
     if entry.disposition:  # only when set, so M13's ids are unchanged by M12's arrival
         parts.append(entry.disposition)
+    if entry.meta:
+        parts.append(json.dumps(entry.meta, sort_keys=True))
     return uuid.uuid5(namespace, "|".join(parts))
 
 
@@ -130,6 +134,7 @@ def _unchanged(current: ledger.LedgerRow, entry: LedgerEntryIn) -> bool:
     return (
         value_same
         and current.disposition == entry.disposition
+        and (current.meta or None) == (entry.meta or None)
         and current.versions == entry.versions.model_dump(mode="json")
     )
 
@@ -718,6 +723,162 @@ def backfill_m06_session(
 ) -> IngestResult:
     report = fetch_m06_report(session_id, candidate_id, base_url=base_url, client=client)
     return ingest_m06(db, report, candidate_id=candidate_id, versions=versions)
+
+
+# -- M18: integrity ----------------------------------------------------------
+
+BANDS = frozenset(
+    {"clean", "minor_anomalies", "review_recommended", "strong_anomalies", "not_assessed"}
+)
+_EVIDENCE_FIELDS = ("kind", "t_start_ms", "t_end_ms", "description", "artifact_uri")
+
+
+def _latest_appeal_status(signal_id: str, appeals: list[dict]) -> str | None:
+    """The newest appeal covering this signal, so a flag always travels with it.
+
+    M18 §8: a reviewer must not be able to see a flag without also seeing
+    whether the student contested it. The ledger keeps them in one entry so no
+    reader can have one without the other.
+    """
+    covering = [a for a in appeals if signal_id in {str(i) for i in a.get("signal_ids") or []}]
+    if not covering:
+        return None
+    covering.sort(key=lambda a: str(a.get("submitted_at") or ""))
+    return str(covering[-1].get("status"))
+
+
+def ingest_m18(
+    db: Session,
+    integrity: dict,
+    *,
+    candidate_id: uuid.UUID,
+    appeals: list[dict] | None = None,
+    versions: dict | None = None,
+) -> IngestResult:
+    """Store M18's `SessionIntegrity` as `integrity_signal` entries.
+
+    One entry per signal (key `<kind>/<signal_id>`, value = M18's confidence,
+    everything else in `meta`) plus one `band` entry carrying the graded band,
+    mode, re-probe counts, when the student was told, and the attestation. A
+    re-delivery after an appeal or a re-probe changes `resolution` or the appeal
+    status, which supersedes the earlier entry and keeps it.
+
+    Kept apart from scores by construction: these are never returned by an
+    unfiltered ledger read (FR-19.19), and nothing here becomes a number a score
+    could be built from.
+
+    **`disclosed_to_student_at` is recorded, not enforced, here.** M18 §6.9:
+    disclosure to the student comes first, always. Whatever later shows these to
+    staff must refuse when it is null; there is no staff read of an individual
+    ledger yet, so there is nothing to refuse today (see the TODO).
+
+    Quality-gated signals are kept, flagged in `meta`, because M18 does not count
+    them toward the band and hiding them would hide that they were suppressed.
+    """
+    result = IngestResult()
+    try:
+        session_id = str(integrity["session_id"])
+        band = str(integrity["band"])
+        mode = str(integrity["mode"])
+    except KeyError as exc:
+        result.rejected.append(Rejection(0, f"missing field {exc}"))
+        return result
+    if band not in BANDS:
+        result.rejected.append(Rejection(0, f"unknown band {band!r}"))
+        return result
+
+    signals = integrity.get("signals") or []
+    all_appeals = appeals or []
+    base = {
+        "candidate_id": str(candidate_id),
+        "session_id": session_id,
+        "claim_kind": "integrity_signal",
+        "versions": versions or {},
+        "computed_at": str(integrity["as_of"]) if integrity.get("as_of") else None,
+    }
+    entries: list[dict] = []
+    origin: list[int] = []
+    horizon = 0
+    for index, sig in enumerate(signals):
+        evidence = [{k: e.get(k) for k in _EVIDENCE_FIELDS} for e in sig.get("evidence") or []]
+        horizon = max(horizon, int(sig.get("at_ms") or 0) + int(sig.get("duration_ms") or 0))
+        try:
+            signal_id = str(sig["id"])
+            kind = str(sig["kind"])
+            confidence = float(sig["confidence"])
+        except (KeyError, TypeError, ValueError) as exc:
+            result.rejected.append(Rejection(index, f"missing or bad field: {exc}"))
+            continue
+        entries.append(
+            {
+                **base,
+                "turn_id": str(sig["turn_id"]) if sig.get("turn_id") else None,
+                "claim_key": f"{kind}/{signal_id}",
+                "value": confidence,
+                "evidence": evidence,
+                "meta": {
+                    "signal_id": signal_id,
+                    "kind": kind,
+                    "severity": sig.get("severity"),
+                    "at_ms": sig.get("at_ms"),
+                    "duration_ms": sig.get("duration_ms"),
+                    "quality_gated": bool(sig.get("quality_gated")),
+                    "action_taken": sig.get("action_taken"),
+                    "resolution": sig.get("resolution"),
+                    "appeal_status": _latest_appeal_status(signal_id, all_appeals),
+                },
+            }
+        )
+        origin.append(index)
+
+    counted = sum(
+        1
+        for sig in signals
+        if not sig.get("quality_gated")
+        and sig.get("resolution") not in ("dismissed", "cleared_by_reprobe")
+    )
+    entries.append(
+        {
+            **base,
+            "turn_id": None,
+            "claim_key": "band",
+            "value": band,
+            "evidence": [
+                {
+                    "kind": "event_log",
+                    "t_start_ms": 0,
+                    "t_end_ms": horizon,
+                    "description": (
+                        f"Band computed by integrity monitoring from {len(signals)} "
+                        f"signal(s), {counted} counted."
+                    ),
+                    "artifact_uri": None,
+                }
+            ],
+            "meta": {
+                "mode": mode,
+                "reprobes_issued": integrity.get("reprobes_issued"),
+                "reprobes_passed": integrity.get("reprobes_passed"),
+                "disclosed_to_student_at": (
+                    str(integrity["disclosed_to_student_at"])
+                    if integrity.get("disclosed_to_student_at")
+                    else None
+                ),
+                "attestation": integrity.get("attestation"),
+            },
+        }
+    )
+    origin.append(len(signals))
+
+    return _ingest(
+        db,
+        entries,
+        kind="integrity_signal",
+        namespace=M18_NAMESPACE,
+        stale=_older_than_current,
+        result=result,
+        index_of=lambda i: origin[i],
+    )
 
 
 def m13_base_url() -> str:

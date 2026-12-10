@@ -39,6 +39,29 @@ ClaimKind = Literal[
 Disposition = Literal["scored", "coaching", "diagnostic", "suppressed"]
 
 
+class IntegrityEvidence(BaseModel):
+    """M18's evidence: a described window of an event log, clip or edit.
+
+    Not an `EvidenceRef`: M18 evidence has no artifact id or checksum to verify
+    against, only a student-readable description and a time window. It is stored
+    as given and shown as a description — never as verified evidence.
+    """
+
+    kind: Literal[
+        "event_log", "transcript_span", "audio_clip", "frame_hash", "keystroke_window", "code_diff"
+    ]
+    t_start_ms: int = Field(ge=0)
+    t_end_ms: int = Field(ge=0)
+    description: str = Field(min_length=1)
+    artifact_uri: str | None = None
+
+    @model_validator(mode="after")
+    def _ordered(self) -> IntegrityEvidence:
+        if self.t_end_ms < self.t_start_ms:
+            raise ValueError("evidence window ends before it starts")
+        return self
+
+
 class LedgerError(ValueError):
     """A write the ledger refuses. The message says why, for the producer."""
 
@@ -63,7 +86,9 @@ class LedgerEntryIn(BaseModel):
     #: M12's validity gate, carried through so it stays enforceable here. Required
     #: for delivery_signal and forbidden elsewhere.
     disposition: Disposition | None = None
-    evidence: list[EvidenceRef] = Field(min_length=1)
+    evidence: list[EvidenceRef | IntegrityEvidence] = Field(min_length=1)
+    #: Claim-specific facts (integrity_signal only for now).
+    meta: dict | None = None
     versions: VersionStamp
     computed_at: datetime | None = None
 
@@ -84,8 +109,22 @@ class LedgerEntryIn(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _evidence_matches_the_claim(self) -> LedgerEntryIn:
+        integrity = self.claim_kind == "integrity_signal"
+        for ref in self.evidence:
+            if integrity != isinstance(ref, IntegrityEvidence):
+                raise ValueError(
+                    "only integrity_signal carries integrity evidence, and it carries nothing else"
+                )
+        if self.meta is not None and not integrity:
+            raise ValueError(f"meta applies to integrity_signal, not {self.claim_kind}")
+        return self
+
+    @model_validator(mode="after")
     def _refs_belong_to_the_session(self) -> LedgerEntryIn:
         for ref in self.evidence:
+            if isinstance(ref, IntegrityEvidence):
+                continue
             if ref.session_id != self.session_id:
                 raise ValueError(
                     f"evidence cites session {ref.session_id}, entry is for {self.session_id}"
@@ -107,6 +146,7 @@ def _row(entry: LedgerEntryIn) -> LedgerRow:
         value_num=float(value) if isinstance(value, int | float) else None,
         value_text=value if isinstance(value, str) else None,
         disposition=entry.disposition,
+        meta=entry.meta,
         evidence=[ref.model_dump(mode="json") for ref in entry.evidence],
         versions=entry.versions.model_dump(mode="json"),
         computed_at=entry.computed_at or datetime.now(UTC),
@@ -157,16 +197,23 @@ def for_session(
     claim_kind: str | None = None,
     *,
     include_diagnostic: bool = False,
+    include_integrity: bool = False,
 ) -> list[LedgerRow]:
     """Current (not superseded) entries for a session, oldest first.
 
     `diagnostic` signals are internal (M12 §6.8) and are left out unless asked
     for, so a surface that forgets to filter still cannot show one.
+
+    `integrity_signal` entries are left out too unless that kind is asked for by
+    name: integrity information never sits beside scores (FR-19.19), so an
+    unfiltered read must not put it there.
     """
     stmt = select(LedgerRow).where(
         LedgerRow.session_id == session_id,
         LedgerRow.superseded_by == None,  # noqa: E711 - SQL IS NULL
     )
+    if claim_kind != "integrity_signal" and not include_integrity:
+        stmt = stmt.where(LedgerRow.claim_kind != "integrity_signal")
     if not include_diagnostic:
         stmt = stmt.where(
             or_(LedgerRow.disposition == None, LedgerRow.disposition != "diagnostic")  # noqa: E711
