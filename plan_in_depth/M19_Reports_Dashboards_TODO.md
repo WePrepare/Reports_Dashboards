@@ -53,6 +53,7 @@ _Nothing scouted for this module yet._
 - **M12 write adapter** (`adapters.ingest_m12`, `POST /v1/ledger/ingest/m12`, plus `fused_to_entries` for M12's `FusedAssessment`). **M12 is not built, so this pins the contract rather than consuming real output.** Every `delivery_signal` carries M12's disposition (scored / coaching / diagnostic / suppressed) as a new immutable ledger column; scored needs a number, suppressed carries its reason and no number, a signal with no extractor versions is refused, and `diagnostic` is never served to a student (admin only).
 - **M02 write adapter** (`adapters.ingest_m02`, `POST /v1/ledger/ingest/m02`): takes M02's `coverage_ledger` rows and writes one `coverage` entry per (requirement, turn) at the furthest state reached. Evidence is the turn's transcript spans, taken from M13's entries already in the ledger (or supplied). A turn whose evidence has not landed is a **retryable** rejection. A late older state never moves a scored turn back. `claim_key` is `<jd_id>/<requirement_id>`, because M02's requirement ids are unique only within one parse.
 - **M04 write adapter** (`adapters.ingest_m04`, `POST /v1/ledger/ingest/m04`, plus `chain_theta_before`): each observation that moved the estimate becomes two `mastery_delta` entries — the movement (`theta_after - theta_before`, key = concept) and its standard error (key = `<concept>.se`), so the composer can refuse to report a move smaller than the noise. Propagated, retracted and non-moving observations are ignored. M04's estimator and ontology versions are stamped into `extractor_versions`.
+- **M06 write adapter** (`adapters.ingest_m06`, `POST /v1/ledger/ingest/m06`, and a pull: `POST /v1/ledger/backfill/m06` reads M06's `GET /v1/interviews/{id}/report`): a `break_point` entry per question where the ladder found the break (key = concept, value = rung) and a `<concept>.ceiling` entry where it found a ceiling. Evidence is the student's answer at that rung (M06's turn id is the artifact id). Words the recogniser was unsure of are never quoted: the span is cut to the longest clean stretch, or the entry is rejected. Only `ended` sessions; retries, skips and moved-on questions are ignored. Checked against M06's real `QuestionReport`/`Exchange` models.
 - `module.json` (port 8119, every dependency optional) and the pyproject pin to Platform_Core v0.43.2.
 
 **Known gaps in what exists:**
@@ -75,9 +76,11 @@ _Nothing scouted for this module yet._
 - **A retraction after ingest is not propagated** (the ledger is append-only); it has to arrive as the student's erasure.
 - **Observations with no `turn_id`** (a drill with no turn) are rejected, not stored.
 - M04's episodic tier (`m04_artifacts`) is the natural `ArtifactStore` for evidence resolution; `get_store()` is not wired to it yet.
+- **Decision: `aborted` M06 sessions are refused.** M06 uses that status both for a student leaving early and for a failure on its side ("doesn't count"), and the report does not say which. Whether an early exit's break points should count (EC-19.1) is open; M06 would need to say which it was.
+- **M06's report has no candidate id**; the caller supplies it, so the push route trusts the service caller.
 - Ledger reads are student-only: an officer's reason-gated view needs the access log (FR-19.18).
 
-**Next:** adapters for M6, M18 (build-order day 2), then the report composer.
+**Next:** adapter for M18 (build-order day 2), then M10 and M14 (`oa_score`, `gd_metric`), then the report composer.
 
 ---
 
