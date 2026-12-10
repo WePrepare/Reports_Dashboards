@@ -20,8 +20,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
+from . import adapters, ledger
 from . import evidence as evidence_mod
-from . import ledger
 from .models import LedgerRow
 
 
@@ -90,6 +90,30 @@ def write_entry(entry: ledger.LedgerEntryIn, db: Session = Depends(get_session))
     except ledger.LedgerError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"id": str(row.id)}
+
+
+class M13Batch(BaseModel):
+    entries: list[dict]
+
+
+class BackfillRequest(BaseModel):
+    turn_id: uuid.UUID
+    candidate_id: uuid.UUID
+
+
+@router.post("/ledger/ingest/m13", dependencies=[Depends(require_service)])
+def ingest_m13(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
+    """M13's `ledger_entries` output. Replay-safe; a bad entry does not refuse the rest."""
+    return adapters.ingest_m13(db, batch.entries).as_dict()
+
+
+@router.post("/ledger/backfill/m13", dependencies=[Depends(require_service)])
+def backfill_m13(req: BackfillRequest, db: Session = Depends(get_session)) -> dict:
+    """Pull one turn from M13 (the catch-up path for evaluations made before M19 ran)."""
+    try:
+        return adapters.backfill_m13_turn(db, req.turn_id, req.candidate_id).as_dict()
+    except Exception as exc:  # noqa: BLE001 - M13 down is a 502, not our 500
+        raise HTTPException(status_code=502, detail=f"M13 unavailable: {exc}") from exc
 
 
 @router.get("/ledger/{session_id}", response_model=list[LedgerEntryOut])

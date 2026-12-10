@@ -48,6 +48,9 @@ class LedgerEntryIn(BaseModel):
     it on a screen.
     """
 
+    #: Set by adapters whose source can replay a delivery: a content-derived id
+    #: makes the replay a no-op instead of a second answer.
+    id: uuid.UUID | None = None
     candidate_id: uuid.UUID
     session_id: uuid.UUID
     turn_id: uuid.UUID | None = None
@@ -73,6 +76,7 @@ def _row(entry: LedgerEntryIn) -> LedgerRow:
     if isinstance(value, bool):  # bool is an int; a flag is not a score
         raise LedgerError("a bool is not a ledger value; use 0/1 or a string")
     return LedgerRow(
+        **({"id": entry.id} if entry.id else {}),
         candidate_id=entry.candidate_id,
         session_id=entry.session_id,
         turn_id=entry.turn_id,
@@ -135,6 +139,26 @@ def for_session(
     if claim_kind:
         stmt = stmt.where(LedgerRow.claim_kind == claim_kind)
     return list(db.exec(stmt.order_by(LedgerRow.computed_at)).all())
+
+
+def current_for_claim(
+    db: Session,
+    session_id: uuid.UUID,
+    turn_id: uuid.UUID | None,
+    claim_kind: str,
+    claim_key: str,
+) -> LedgerRow | None:
+    """The live (not superseded) entry for one claim on one turn, if any."""
+    stmt = select(LedgerRow).where(
+        LedgerRow.session_id == session_id,
+        LedgerRow.claim_kind == claim_kind,
+        LedgerRow.claim_key == claim_key,
+        LedgerRow.superseded_by == None,  # noqa: E711 - SQL IS NULL
+    )
+    stmt = stmt.where(
+        LedgerRow.turn_id == turn_id if turn_id else LedgerRow.turn_id == None  # noqa: E711
+    )
+    return db.exec(stmt).first()
 
 
 def history(db: Session, candidate_id: uuid.UUID, claim_key: str) -> list[LedgerRow]:
