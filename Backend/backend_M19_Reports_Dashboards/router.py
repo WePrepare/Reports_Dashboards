@@ -102,6 +102,12 @@ class M13Batch(BaseModel):
     entries: list[dict]
 
 
+class M02Batch(BaseModel):
+    rows: list[dict]
+    versions: dict | None = None
+    evidence_by_turn: dict[str, list[dict]] | None = None
+
+
 class BackfillRequest(BaseModel):
     turn_id: uuid.UUID
     candidate_id: uuid.UUID
@@ -117,6 +123,14 @@ def ingest_m13(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
 def ingest_m12(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
     """M12's delivery signals, each with its disposition. Replay-safe, per-entry results."""
     return adapters.ingest_m12(db, batch.entries).as_dict()
+
+
+@router.post("/ledger/ingest/m02", dependencies=[Depends(require_service)])
+def ingest_m02(batch: M02Batch, db: Session = Depends(get_session)) -> dict:
+    """M02's coverage_ledger rows. Retryable rejections mean "its evidence is not here yet"."""
+    return adapters.ingest_m02(
+        db, batch.rows, versions=batch.versions, evidence_by_turn=batch.evidence_by_turn
+    ).as_dict()
 
 
 @router.post("/ledger/backfill/m13", dependencies=[Depends(require_service)])

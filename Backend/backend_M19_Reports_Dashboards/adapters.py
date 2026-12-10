@@ -31,7 +31,7 @@ import httpx
 from ai_core.guard import identity_headers
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from . import ledger
 from .ledger import LedgerEntryIn
@@ -43,6 +43,8 @@ M13_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000019")
 #: Same rule as M13_NAMESPACE: never change it.
 M12_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000012")
 
+M02_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000002")
+
 M13_DEFAULT_URL = "http://127.0.0.1:8113"
 
 
@@ -50,6 +52,9 @@ M13_DEFAULT_URL = "http://127.0.0.1:8113"
 class Rejection:
     index: int
     reason: str
+    #: True when the same input may succeed later (its evidence has not landed
+    #: yet). A sender that retries a permanent rejection forever is a bug too.
+    retryable: bool = False
 
 
 @dataclass
@@ -57,6 +62,8 @@ class IngestResult:
     appended: int = 0
     superseded: int = 0
     unchanged: int = 0
+    #: Input that is deliberately not ledger material (M02's `planned` rows).
+    ignored: int = 0
     rejected: list[Rejection] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -64,7 +71,11 @@ class IngestResult:
             "appended": self.appended,
             "superseded": self.superseded,
             "unchanged": self.unchanged,
-            "rejected": [{"index": r.index, "reason": r.reason} for r in self.rejected],
+            "ignored": self.ignored,
+            "rejected": [
+                {"index": r.index, "reason": r.reason, "retryable": r.retryable}
+                for r in self.rejected
+            ],
         }
 
 
@@ -122,22 +133,27 @@ def _ingest(
     kind: str,
     namespace: uuid.UUID,
     check: Callable[[LedgerEntryIn], str | None] = lambda _e: None,
+    stale: Callable[[ledger.LedgerRow, LedgerEntryIn], bool] = lambda _c, _e: False,
+    result: IngestResult | None = None,
+    index_of: Callable[[int], int] = lambda i: i,
 ) -> IngestResult:
-    result = IngestResult()
+    result = result if result is not None else IngestResult()
     for index, raw in enumerate(raw_entries):
         try:
             entry = LedgerEntryIn.model_validate(raw)
         except ValidationError as exc:
-            result.rejected.append(Rejection(index, _why(raw, exc)))
+            result.rejected.append(Rejection(index_of(index), _why(raw, exc)))
             continue
         if entry.claim_kind != kind:
             result.rejected.append(
-                Rejection(index, f"this channel writes {kind} only, not {entry.claim_kind}")
+                Rejection(
+                    index_of(index), f"this channel writes {kind} only, not {entry.claim_kind}"
+                )
             )
             continue
         problem = check(entry)
         if problem:
-            result.rejected.append(Rejection(index, problem))
+            result.rejected.append(Rejection(index_of(index), problem))
             continue
 
         entry = entry.model_copy(update={"id": _entry_id(namespace, entry)})
@@ -152,8 +168,8 @@ def _ingest(
             if current is None:
                 ledger.append(db, entry)
                 result.appended += 1
-            elif _unchanged(current, entry):
-                result.unchanged += 1  # re-evaluated to the same answer
+            elif _unchanged(current, entry) or stale(current, entry):
+                result.unchanged += 1  # same answer, or a late duplicate of an older state
             else:
                 ledger.supersede(db, current.id, entry)
                 result.superseded += 1
@@ -162,7 +178,7 @@ def _ingest(
             result.unchanged += 1
         except ledger.LedgerError as exc:
             db.rollback()
-            result.rejected.append(Rejection(index, str(exc)))
+            result.rejected.append(Rejection(index_of(index), str(exc)))
     return result
 
 
@@ -243,6 +259,155 @@ def fused_to_entries(
         for channel in fused.get("suppressed_channels") or []
     ]
     return entries
+
+
+# -- M02: coverage ----------------------------------------------------------
+
+#: How far through a turn's life each M02 state is — M02's own order, copied so
+#: a late `answered` cannot move a scored turn backwards here either.
+_PROGRESS = {"asked": 1, "answered": 2, "skipped": 3, "scored": 4}
+
+
+def coverage_key(jd_id: uuid.UUID | str, requirement_id: str) -> str:
+    """`<jd_id>/<requirement_id>`. M02's requirement ids are unique only within
+    one parse, so a bare "R-3" would merge two different postings' R-3 the day a
+    student prepares for two drives."""
+    return f"{jd_id}/{requirement_id}"
+
+
+def _progress_of(row: ledger.LedgerRow) -> int:
+    if row.value_num is not None:
+        return _PROGRESS["scored"]
+    return _PROGRESS.get(row.value_text or "", 0)
+
+
+def _coverage_stale(current: ledger.LedgerRow, entry: LedgerEntryIn) -> bool:
+    incoming = _PROGRESS["scored"] if isinstance(entry.value, float) else _PROGRESS.get(
+        str(entry.value), 0
+    )
+    return _progress_of(current) > incoming
+
+
+def _turn_evidence(db: Session, session_id: uuid.UUID, turn_id: uuid.UUID) -> list[dict]:
+    """The evidence already in the ledger for this turn (M13's spans), deduplicated."""
+    rows = db.exec(
+        select(ledger.LedgerRow).where(
+            ledger.LedgerRow.session_id == session_id,
+            ledger.LedgerRow.turn_id == turn_id,
+            ledger.LedgerRow.claim_kind == "dimension_score",
+            ledger.LedgerRow.superseded_by == None,  # noqa: E711 - SQL IS NULL
+        )
+    ).all()
+    seen: set[tuple] = set()
+    out: list[dict] = []
+    for row in rows:
+        for ref in row.evidence:
+            span = ref.get("span") or {}
+            artifact = span.get("artifact_id") or ref.get("artifact_id")
+            key = (artifact, span.get("start"), span.get("end"))
+            if key not in seen:
+                seen.add(key)
+                out.append(ref)
+    return out
+
+
+def ingest_m02(
+    db: Session,
+    rows: list[dict],
+    *,
+    versions: dict | None = None,
+    evidence_by_turn: dict[str, list[dict]] | None = None,
+) -> IngestResult:
+    """Store M02's per-turn coverage events as `coverage` entries.
+
+    `rows` are M02 `coverage_ledger` rows (session_id, candidate_id, jd_id,
+    requirement_id, turn_id, state, score, updated_at). One entry per
+    (requirement, turn), at the furthest state that turn reached; moving on
+    asked → answered → scored supersedes, and an older state arriving late is a
+    no-op.
+
+    Evidence is the turn's transcript spans: supplied in `evidence_by_turn`, or
+    else taken from M13's entries already in this ledger. A turn with neither
+    is **retryable**, not refused for good — M13's entries may simply not have
+    arrived. `planned` rows are ignored: a requirement nobody asked about has
+    no turn and no evidence, and "promised but never asked" is read from M02's
+    plan at compose time, not stored as a claim the ledger cannot back.
+
+    The value is the state as text, or the 0..1 score once scored. A number
+    here always means scored; M02 itself never writes 0.0 for "no score".
+    """
+    result = IngestResult()
+    stamp = versions or {}
+    supplied = evidence_by_turn or {}
+    best: dict[tuple[str, str, str], tuple[int, dict]] = {}
+    for index, raw in enumerate(rows):
+        try:
+            state = raw["state"]
+            key = (str(raw["jd_id"]), str(raw["requirement_id"]), str(raw.get("turn_id") or ""))
+            session_id, candidate_id = raw["session_id"], raw["candidate_id"]
+        except KeyError as exc:
+            result.rejected.append(Rejection(index, f"missing field {exc}"))
+            continue
+        if state == "planned":
+            result.ignored += 1
+            continue
+        if state not in _PROGRESS:
+            result.rejected.append(Rejection(index, f"unknown coverage state {state!r}"))
+            continue
+        if not key[2]:
+            result.rejected.append(Rejection(index, f"a {state} row needs a turn_id"))
+            continue
+        seen = best.get(key)
+        if seen is None or _PROGRESS[state] >= _PROGRESS[seen[1]["state"]]:
+            best[key] = (index, {**raw, "session_id": session_id, "candidate_id": candidate_id})
+
+    entries: list[dict] = []
+    origin: list[int] = []
+    for (jd_id, requirement_id, turn_id), (index, raw) in best.items():
+        try:
+            session_uuid, turn_uuid = uuid.UUID(str(raw["session_id"])), uuid.UUID(turn_id)
+        except ValueError as exc:
+            result.rejected.append(Rejection(index, f"bad id: {exc}"))
+            continue
+        evidence = supplied.get(turn_id) or _turn_evidence(db, session_uuid, turn_uuid)
+        if not evidence:
+            result.rejected.append(
+                Rejection(
+                    index,
+                    "no evidence for this turn yet: M13's entries for it have not reached "
+                    "the ledger, and none was supplied",
+                    retryable=True,
+                )
+            )
+            continue
+        scored = raw["state"] == "scored"
+        if scored and raw.get("score") is None:
+            result.rejected.append(Rejection(index, "a scored row needs a score"))
+            continue
+        entries.append(
+            {
+                "candidate_id": str(raw["candidate_id"]),
+                "session_id": str(raw["session_id"]),
+                "turn_id": turn_id,
+                "claim_kind": "coverage",
+                "claim_key": coverage_key(jd_id, requirement_id),
+                "value": float(raw["score"]) if scored else raw["state"],
+                "evidence": evidence,
+                "versions": stamp,
+                "computed_at": str(raw["updated_at"]) if raw.get("updated_at") else None,
+            }
+        )
+        origin.append(index)
+
+    return _ingest(
+        db,
+        entries,
+        kind="coverage",
+        namespace=M02_NAMESPACE,
+        stale=_coverage_stale,
+        result=result,
+        index_of=lambda i: origin[i],
+    )
 
 
 def m13_base_url() -> str:
