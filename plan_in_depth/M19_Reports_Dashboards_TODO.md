@@ -50,6 +50,7 @@ _Nothing scouted for this module yet._
 - Evidence resolution on `ai_core.evidence.resolve`, with the audio-expiry degradation.
 - `/v1` router behind `candidate_guard`; `POST /v1/ledger/entries` is service-only.
 - **M13 write adapter** (`adapters.py`): `POST /v1/ledger/ingest/m13` takes M13's `emit.ledger_entries` output; `POST /v1/ledger/backfill/m13` pulls a turn from M13's `/outbound`. Replay-safe (content-derived ids), re-scores supersede, a bad entry is rejected with a reason without refusing the batch. Checked against M13's real `ledger_entries` output.
+- **M12 write adapter** (`adapters.ingest_m12`, `POST /v1/ledger/ingest/m12`, plus `fused_to_entries` for M12's `FusedAssessment`). **M12 is not built, so this pins the contract rather than consuming real output.** Every `delivery_signal` carries M12's disposition (scored / coaching / diagnostic / suppressed) as a new immutable ledger column; scored needs a number, suppressed carries its reason and no number, a signal with no extractor versions is refused, and `diagnostic` is never served to a student (admin only).
 - `module.json` (port 8119, every dependency optional) and the pyproject pin to Platform_Core v0.43.2.
 
 **Known gaps in what exists:**
@@ -62,9 +63,11 @@ _Nothing scouted for this module yet._
 - **M13 does not push yet.** M13 has no outbox channel to M19 (its `delivery.py` says so), so entries arrive only by backfill until M13 adds one.
 - **M13 scores on `evidence_required: false` dimensions are not stored** — no spans, no entry (FR-19.2). They are reported back as rejections; decide whether those dimensions should ever be displayed.
 - The ledger stores M13's `raw_score`, as M13 emits it, not the calibrated value.
+- **M12's real output is unknown.** The mapping in `fused_to_entries` follows spec §5; `FusedAssessment` names no session, candidate or artifact, so the caller must supply them. Re-check against M12 when it exists.
+- `disposition` is a new column and there is no migration: a `dev.db` made before it needs deleting.
 - Ledger reads are student-only: an officer's reason-gated view needs the access log (FR-19.18).
 
-**Next:** adapters for M12, M2, M4, M6, M18 (build-order day 2), then the report composer.
+**Next:** adapters for M2, M4, M6, M18 (build-order day 2), then the report composer.
 
 ---
 
