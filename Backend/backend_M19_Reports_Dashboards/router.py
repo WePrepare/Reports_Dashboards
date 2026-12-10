@@ -113,6 +113,17 @@ class BackfillRequest(BaseModel):
     candidate_id: uuid.UUID
 
 
+class M06Report(BaseModel):
+    report: dict
+    candidate_id: uuid.UUID
+    versions: dict | None = None
+
+
+class M06Backfill(BaseModel):
+    session_id: uuid.UUID
+    candidate_id: uuid.UUID
+
+
 @router.post("/ledger/ingest/m13", dependencies=[Depends(require_service)])
 def ingest_m13(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
     """M13's `ledger_entries` output. Replay-safe; a bad entry does not refuse the rest."""
@@ -123,6 +134,23 @@ def ingest_m13(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
 def ingest_m12(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
     """M12's delivery signals, each with its disposition. Replay-safe, per-entry results."""
     return adapters.ingest_m12(db, batch.entries).as_dict()
+
+
+@router.post("/ledger/ingest/m06", dependencies=[Depends(require_service)])
+def ingest_m06(body: M06Report, db: Session = Depends(get_session)) -> dict:
+    """An M06 session report: its break points and ceilings, once the session has ended."""
+    return adapters.ingest_m06(
+        db, body.report, candidate_id=body.candidate_id, versions=body.versions
+    ).as_dict()
+
+
+@router.post("/ledger/backfill/m06", dependencies=[Depends(require_service)])
+def backfill_m06(req: M06Backfill, db: Session = Depends(get_session)) -> dict:
+    """Pull a finished session's report from M06 and store its break points."""
+    try:
+        return adapters.backfill_m06_session(db, req.session_id, req.candidate_id).as_dict()
+    except Exception as exc:  # noqa: BLE001 - M06 down is a 502, not our 500
+        raise HTTPException(status_code=502, detail=f"M06 unavailable: {exc}") from exc
 
 
 @router.post("/ledger/ingest/m04", dependencies=[Depends(require_service)])

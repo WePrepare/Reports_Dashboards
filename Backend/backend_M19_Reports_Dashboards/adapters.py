@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import httpx
+from ai_core.evidence import sha256_hex
 from ai_core.guard import identity_headers
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
@@ -47,6 +48,10 @@ M12_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000012")
 M02_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000002")
 
 M04_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000004")
+
+M06_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000006")
+
+M06_DEFAULT_URL = "http://127.0.0.1:8106"
 
 M13_DEFAULT_URL = "http://127.0.0.1:8113"
 
@@ -530,6 +535,189 @@ def ingest_m04(db: Session, rows: list[dict]) -> IngestResult:
         result=result,
         index_of=lambda i: origin[i],
     )
+
+
+# -- M06: break points -------------------------------------------------------
+
+#: The shortest span worth quoting. Same floor as the one-line guard (spec §6.4).
+MIN_QUOTE = 15
+
+
+def _sure_span(text: str, unsure: list) -> tuple[int, int] | None:
+    """The longest stretch of `text` the recogniser was NOT unsure of.
+
+    M06 keeps `unsure` ranges because words a recogniser guessed at must not be
+    quoted back as what the student said (it put "Uho of one" in a student's
+    mouth once). A ledger span that quoted the whole answer would undo that, so
+    the evidence is cut to the longest clean stretch, or refused if none is
+    long enough.
+    """
+    cuts = sorted((int(a), int(b)) for a, b in unsure if int(b) > int(a))
+    runs: list[tuple[int, int]] = []
+    at = 0
+    for start, end in cuts:
+        if start > at:
+            runs.append((at, start))
+        at = max(at, end)
+    if at < len(text):
+        runs.append((at, len(text)))
+    best: tuple[int, int] | None = None
+    for start, end in runs:
+        piece = text[start:end]
+        lead = len(piece) - len(piece.lstrip())
+        start, end = start + lead, end - (len(piece) - len(piece.rstrip()))
+        if end - start >= MIN_QUOTE and (best is None or end - start > best[1] - best[0]):
+            best = (start, end)
+    return best
+
+
+def _answer_at_depth(exchanges: list[dict], depth: int) -> dict | None:
+    """The student's first (non-retry) answer to the interviewer's rung at `depth`."""
+    asked: int | None = None
+    for ex in exchanges:
+        if ex.get("retry"):
+            continue
+        if ex.get("role") == "interviewer":
+            asked = int(ex.get("depth") or 0)
+        elif ex.get("role") == "candidate" and asked == depth and ex.get("turn_id"):
+            return ex
+    return None
+
+
+def ingest_m06(
+    db: Session,
+    report: dict,
+    *,
+    candidate_id: uuid.UUID,
+    versions: dict | None = None,
+) -> IngestResult:
+    """Store the break points and ceilings in an M06 `SessionReport`.
+
+    One `break_point` entry per question where the ladder found where the
+    reasoning stopped holding (key = the concept, value = the rung) and one
+    `<concept>.ceiling` where two strong answers at depth 4+ established it.
+    Evidence is the student's answer at that rung — M06's turn id is the
+    artifact id, as M13 cites it — cut to the clean stretch (`_sure_span`).
+
+    Only a session that has `ended`. Break points mid-session are provisional,
+    and an `aborted` one is refused: M06 uses that status both for a student
+    leaving early and for the session failing on our side ("doesn't count"),
+    and the report does not say which. A question with no concept cannot be
+    placed on the per-concept map and is ignored, like skipped and moved-on
+    ones (nothing was answered) and retries (never the scored attempt).
+    """
+    result = IngestResult()
+    status = str(report.get("status"))
+    if status != "ended":
+        result.rejected.append(
+            Rejection(
+                0,
+                f"session status is {status!r}: break points are stored once a session has ended",
+                retryable=status in ("live", "paused", "planned"),
+            )
+        )
+        return result
+    session_id = str(report["session_id"])
+    entries: list[dict] = []
+    origin: list[int] = []
+    for index, q in enumerate(report.get("questions") or []):
+        concept = q.get("concept_id")
+        wanted = [("break_depth", concept), ("ceiling", f"{concept}.ceiling" if concept else None)]
+        found = [(f, k) for f, k in wanted if q.get(f) is not None]
+        if not found:
+            continue
+        if not concept or q.get("skipped") or q.get("moved_on"):
+            result.ignored += 1
+            continue
+        for depth_field, key in found:
+            answer = _answer_at_depth(q.get("exchanges") or [], int(q[depth_field]))
+            if answer is None:
+                result.rejected.append(
+                    Rejection(index, f"no answer found at rung {q[depth_field]} to cite")
+                )
+                continue
+            text = answer["text"]
+            span = _sure_span(text, answer.get("unsure") or [])
+            if span is None:
+                result.rejected.append(
+                    Rejection(index, "the answer has no clear stretch long enough to quote")
+                )
+                continue
+            turn = str(answer["turn_id"])
+            entries.append(
+                {
+                    "candidate_id": str(candidate_id),
+                    "session_id": session_id,
+                    "turn_id": turn,
+                    "claim_kind": "break_point",
+                    "claim_key": key,
+                    "value": float(q[depth_field]),
+                    "evidence": [
+                        {
+                            "kind": "span",
+                            "session_id": session_id,
+                            "turn_id": turn,
+                            "span": {
+                                "artifact_type": "transcript",
+                                "artifact_id": turn,
+                                "start": span[0],
+                                "end": span[1],
+                                "quote": text[span[0] : span[1]],
+                            },
+                            "checksum": sha256_hex(text),
+                        }
+                    ],
+                    "versions": versions or {},
+                    "computed_at": str(report["ended_at"]) if report.get("ended_at") else None,
+                }
+            )
+            origin.append(index)
+
+    return _ingest(
+        db,
+        entries,
+        kind="break_point",
+        namespace=M06_NAMESPACE,
+        result=result,
+        index_of=lambda i: origin[i],
+    )
+
+
+def m06_base_url() -> str:
+    return os.getenv("M06_BASE_URL", M06_DEFAULT_URL)
+
+
+def fetch_m06_report(
+    session_id: uuid.UUID,
+    candidate_id: uuid.UUID,
+    *,
+    base_url: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict:
+    """Pull a session's report from M06, as the student (its routes are guarded)."""
+    url = f"{(base_url or m06_base_url()).rstrip('/')}/v1/interviews/{session_id}/report"
+    owns = client is None
+    client = client or httpx.Client(timeout=10.0)
+    try:
+        response = client.get(url, headers=identity_headers(candidate_id))
+        response.raise_for_status()
+        return response.json()
+    finally:
+        if owns:
+            client.close()
+
+
+def backfill_m06_session(
+    db: Session,
+    session_id: uuid.UUID,
+    candidate_id: uuid.UUID,
+    *,
+    base_url: str | None = None,
+    client: httpx.Client | None = None,
+    versions: dict | None = None,
+) -> IngestResult:
+    report = fetch_m06_report(session_id, candidate_id, base_url=base_url, client=client)
+    return ingest_m06(db, report, candidate_id=candidate_id, versions=versions)
 
 
 def m13_base_url() -> str:
