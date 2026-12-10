@@ -1,0 +1,120 @@
+"""HTTP surface — spec §7, the ledger half only.
+
+Only routes this module can honestly serve today. Access is decided once, on
+the router: every route below — and every route added later — passes through
+`enforce_access`, so a sixteenth endpoint cannot forget it. A session id is
+resolved to the candidate it belongs to, so changing a UUID in the URL is not
+an attack.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from ai_core.db import get_session
+from ai_core.guard import candidate_guard
+from ai_core.identity import Principal
+from ai_core.service import require_service
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
+from sqlmodel import Session, select
+
+from . import evidence as evidence_mod
+from . import ledger
+from .models import LedgerRow
+
+
+def enforce_access(request: Request, db: Session = Depends(get_session)) -> Principal | None:
+    def by_session(session_id: str) -> str | None:
+        try:
+            sid = uuid.UUID(session_id)
+        except ValueError:
+            return None
+        row = db.exec(select(LedgerRow).where(LedgerRow.session_id == sid)).first()
+        return str(row.candidate_id) if row else None
+
+    def by_entry(entry_id: str) -> str | None:
+        try:
+            row = db.get(LedgerRow, uuid.UUID(entry_id))
+        except ValueError:
+            return None
+        return str(row.candidate_id) if row else None
+
+    return candidate_guard({"session_id": by_session, "entry_id": by_entry})(request)
+
+
+router = APIRouter(prefix="/v1", dependencies=[Depends(enforce_access)])
+
+
+def get_store() -> Any:
+    """The artifact store. Overridden when M04's episodic tier is wired in."""
+    return evidence_mod.NullStore()
+
+
+def get_audio_signer() -> evidence_mod.AudioSigner | None:
+    return None
+
+
+class LedgerEntryOut(BaseModel):
+    id: uuid.UUID
+    session_id: uuid.UUID
+    turn_id: uuid.UUID | None
+    claim_kind: str
+    claim_key: str
+    value: float | str | None
+    versions: dict
+    computed_at: str
+    superseded_by: uuid.UUID | None
+
+
+def _out(row: LedgerRow) -> LedgerEntryOut:
+    return LedgerEntryOut(
+        id=row.id,
+        session_id=row.session_id,
+        turn_id=row.turn_id,
+        claim_kind=row.claim_kind,
+        claim_key=row.claim_key,
+        value=row.value_num if row.value_num is not None else row.value_text,
+        versions=row.versions,
+        computed_at=row.computed_at.isoformat(),
+        superseded_by=row.superseded_by,
+    )
+
+
+@router.post("/ledger/entries", status_code=201, dependencies=[Depends(require_service)])
+def write_entry(entry: ledger.LedgerEntryIn, db: Session = Depends(get_session)) -> dict[str, str]:
+    """Module-to-module only. A browser cannot write evidence about a student."""
+    try:
+        row = ledger.append(db, entry)
+    except ledger.LedgerError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"id": str(row.id)}
+
+
+@router.get("/ledger/{session_id}", response_model=list[LedgerEntryOut])
+def read_session(
+    session_id: uuid.UUID,
+    claim_kind: str | None = Query(default=None),
+    db: Session = Depends(get_session),
+) -> list[LedgerEntryOut]:
+    rows = ledger.for_session(db, session_id, claim_kind)
+    if not rows:
+        raise HTTPException(status_code=404, detail="No ledger entries for this session.")
+    return [_out(r) for r in rows]
+
+
+@router.get(
+    "/ledger/entry/{entry_id}/evidence",
+    response_model=list[evidence_mod.ResolvedEvidence],
+)
+def read_evidence(
+    entry_id: uuid.UUID,
+    db: Session = Depends(get_session),
+    store: Any = Depends(get_store),
+    signer: evidence_mod.AudioSigner | None = Depends(get_audio_signer),
+) -> list[evidence_mod.ResolvedEvidence]:
+    row = db.get(LedgerRow, entry_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="No such ledger entry.")
+    return evidence_mod.resolve_entry(row, store, signer)

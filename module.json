@@ -1,0 +1,24 @@
+{
+  "module": "M19",
+  "name": "Reports, Evidence Ledger & Dashboards",
+  "spec": "plan_in_depth/M19_Reports_Dashboards.md (branch: todo)",
+  "repo": "https://github.com/WePrepare/Reports_Dashboards",
+  "owner": "E3",
+  "phase": "2-4",
+  "ports": { "backend": 8119, "frontend": 5219 },
+  "core": { "repo": "https://github.com/WePrepare/Platform_Core", "version": "v0.43.2" },
+  "_comment_depends_on": [
+    "Everything is OPTIONAL: a missing producer narrows a report, never blocks it (spec §6.3).",
+    "`on_missing` is shown to a human: write a sentence they can act on."
+  ],
+  "depends_on": [
+    { "module": "M13", "name": "Evaluation Engine", "reason": "dimension_score entries with evidence spans",
+      "on_missing": "Reports show transcript and coverage only; scores appear when evaluation lands.", "required": false },
+    { "module": "M12", "name": "Multimodal Analysis Suite", "reason": "delivery_signal entries",
+      "on_missing": "The delivery section says delivery feedback is unavailable.", "required": false },
+    { "module": "M16", "name": "Next-action planner", "reason": "the report's next action",
+      "on_missing": "A generic next step is shown, labelled as generic.", "required": false },
+    { "module": "M18", "name": "Integrity", "reason": "integrity_signal entries, rendered in a separate section",
+      "on_missing": "No integrity section is shown.", "required": false }
+  ]
+}
