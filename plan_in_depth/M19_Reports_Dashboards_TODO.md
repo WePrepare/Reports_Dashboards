@@ -52,6 +52,7 @@ _Nothing scouted for this module yet._
 - **M13 write adapter** (`adapters.py`): `POST /v1/ledger/ingest/m13` takes M13's `emit.ledger_entries` output; `POST /v1/ledger/backfill/m13` pulls a turn from M13's `/outbound`. Replay-safe (content-derived ids), re-scores supersede, a bad entry is rejected with a reason without refusing the batch. Checked against M13's real `ledger_entries` output.
 - **M12 write adapter** (`adapters.ingest_m12`, `POST /v1/ledger/ingest/m12`, plus `fused_to_entries` for M12's `FusedAssessment`). **M12 is not built, so this pins the contract rather than consuming real output.** Every `delivery_signal` carries M12's disposition (scored / coaching / diagnostic / suppressed) as a new immutable ledger column; scored needs a number, suppressed carries its reason and no number, a signal with no extractor versions is refused, and `diagnostic` is never served to a student (admin only).
 - **M02 write adapter** (`adapters.ingest_m02`, `POST /v1/ledger/ingest/m02`): takes M02's `coverage_ledger` rows and writes one `coverage` entry per (requirement, turn) at the furthest state reached. Evidence is the turn's transcript spans, taken from M13's entries already in the ledger (or supplied). A turn whose evidence has not landed is a **retryable** rejection. A late older state never moves a scored turn back. `claim_key` is `<jd_id>/<requirement_id>`, because M02's requirement ids are unique only within one parse.
+- **M04 write adapter** (`adapters.ingest_m04`, `POST /v1/ledger/ingest/m04`, plus `chain_theta_before`): each observation that moved the estimate becomes two `mastery_delta` entries — the movement (`theta_after - theta_before`, key = concept) and its standard error (key = `<concept>.se`), so the composer can refuse to report a move smaller than the noise. Propagated, retracted and non-moving observations are ignored. M04's estimator and ontology versions are stamped into `extractor_versions`.
 - `module.json` (port 8119, every dependency optional) and the pyproject pin to Platform_Core v0.43.2.
 
 **Known gaps in what exists:**
@@ -69,9 +70,14 @@ _Nothing scouted for this module yet._
 - **M02 cannot be pulled yet.** Its `GET /coverage/...` report has counts and scores per requirement but no turn ids, so a requirement cannot be tied to evidence. M02 needs to expose its per-turn rows (or push them); until then this adapter only takes pushed rows.
 - **"Promised but never asked" is not in the ledger** (no turn, no evidence). The composer must read it from M02's plan and compare.
 - Coverage entries wait on M13: no M13 entry for a turn means no evidence, so coverage for a session with no scoring yet is retryable, not stored (EC-19.2 needs a transcript-only evidence source).
+- **M04 cannot be pulled yet.** `evidence_for` returns `theta_after` but no `theta_before`, `turn_id` or `versions`, and `/trajectory` has no observation ids or evidence. M04 needs to expose them (or push). `chain_theta_before` can rebuild `theta_before`, but only from a complete chain.
+- **`VersionStamp.comparable_to` ignores the estimator and ontology.** M04's versions sit in `extractor_versions`, so a delta from a changed estimator would still compare as comparable. The fix is in Platform_Core, not here.
+- **A retraction after ingest is not propagated** (the ledger is append-only); it has to arrive as the student's erasure.
+- **Observations with no `turn_id`** (a drill with no turn) are rejected, not stored.
+- M04's episodic tier (`m04_artifacts`) is the natural `ArtifactStore` for evidence resolution; `get_store()` is not wired to it yet.
 - Ledger reads are student-only: an officer's reason-gated view needs the access log (FR-19.18).
 
-**Next:** adapters for M4, M6, M18 (build-order day 2), then the report composer.
+**Next:** adapters for M6, M18 (build-order day 2), then the report composer.
 
 ---
 

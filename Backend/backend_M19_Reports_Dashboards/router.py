@@ -125,6 +125,12 @@ def ingest_m12(batch: M13Batch, db: Session = Depends(get_session)) -> dict:
     return adapters.ingest_m12(db, batch.entries).as_dict()
 
 
+@router.post("/ledger/ingest/m04", dependencies=[Depends(require_service)])
+def ingest_m04(batch: M02Batch, db: Session = Depends(get_session)) -> dict:
+    """M04 observations as mastery_delta entries (movement + its standard error)."""
+    return adapters.ingest_m04(db, batch.rows).as_dict()
+
+
 @router.post("/ledger/ingest/m02", dependencies=[Depends(require_service)])
 def ingest_m02(batch: M02Batch, db: Session = Depends(get_session)) -> dict:
     """M02's coverage_ledger rows. Retryable rejections mean "its evidence is not here yet"."""

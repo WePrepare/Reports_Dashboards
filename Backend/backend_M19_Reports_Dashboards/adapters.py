@@ -26,6 +26,7 @@ import os
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 import httpx
 from ai_core.guard import identity_headers
@@ -44,6 +45,8 @@ M13_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000019")
 M12_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000012")
 
 M02_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000002")
+
+M04_NAMESPACE = uuid.UUID("6f1c1d3e-0000-4000-8000-000000000004")
 
 M13_DEFAULT_URL = "http://127.0.0.1:8113"
 
@@ -405,6 +408,125 @@ def ingest_m02(
         kind="coverage",
         namespace=M02_NAMESPACE,
         stale=_coverage_stale,
+        result=result,
+        index_of=lambda i: origin[i],
+    )
+
+
+# -- M04: mastery movement ---------------------------------------------------
+
+
+def chain_theta_before(rows: list[dict], prior_theta: float) -> list[dict]:
+    """Fill `theta_before` from consecutive `theta_after`s.
+
+    M04's `evidence_for` returns `theta_after` per observation and no
+    `theta_before`. This derives it, and is only right on the COMPLETE
+    chronological list for one (candidate, concept) — every observation,
+    propagated ones included, since each stores the theta it left behind.
+    `prior_theta` is what the first one started from (M04's `Mastery` default).
+    A list with a gap would produce a confident wrong delta, so it is the
+    caller's job to pass the whole chain; rows already carrying `theta_before`
+    keep it.
+    """
+    out: list[dict] = []
+    previous = prior_theta
+    for row in sorted(rows, key=lambda r: str(r["observed_at"])):
+        out.append({**row, "theta_before": row.get("theta_before", previous)})
+        previous = row["theta_after"]
+    return out
+
+
+def _as_utc(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _older_than_current(current: ledger.LedgerRow, entry: LedgerEntryIn) -> bool:
+    return entry.computed_at is not None and _as_utc(entry.computed_at) < _as_utc(
+        current.computed_at
+    )
+
+
+def _m04_versions(row: dict) -> dict:
+    stamp = dict(row.get("versions") or {})
+    extractors = dict(stamp.get("extractor_versions") or {})
+    for label, field_name in (
+        ("m04.estimator", "estimator_version"),
+        ("m04.ontology", "ontology_version"),
+    ):
+        if row.get(field_name):
+            extractors[label] = str(row[field_name])
+    stamp["extractor_versions"] = extractors or None
+    return stamp
+
+
+def ingest_m04(db: Session, rows: list[dict]) -> IngestResult:
+    """Store M04 observations as `mastery_delta` entries.
+
+    Per observation that moved the estimate, two entries: the movement
+    (`claim_key` = concept id, value = `theta_after - theta_before`) and its
+    uncertainty (`<concept>.se`, value = `se_after`). A delta with no standard
+    error is a trap: "↑ recursion" from a move smaller than the noise is the
+    unearned claim the report must not make, and the composer can only avoid it
+    if the ledger kept the noise.
+
+    Skipped as `ignored`, not errors: observations that did not move the
+    estimate (M04 EC-4.17), propagated ones (inherited, never displayable,
+    FR-4.24) and retracted ones. Needs `turn_id`: without it two observations
+    of one concept in one session would supersede each other and lose the first.
+
+    Not handled: M04 retracting an observation AFTER it was ingested. The ledger
+    is append-only; that has to arrive as the student's erasure, not here.
+    """
+    result = IngestResult()
+    entries: list[dict] = []
+    origin: list[int] = []
+    for index, row in enumerate(rows):
+        try:
+            row["observation_id"]  # noqa: B018 - presence check: no id, no provenance
+            concept = row["concept_id"]
+            theta_after, se_after = float(row["theta_after"]), float(row["se_after"])
+            row["candidate_id"], row["session_id"]  # noqa: B018 - presence check
+        except (KeyError, TypeError, ValueError) as exc:
+            result.rejected.append(Rejection(index, f"missing or bad field: {exc}"))
+            continue
+        if (
+            row.get("retracted")
+            or row.get("kind") == "propagated"
+            or not row.get("moved_the_estimate", True)
+        ):
+            result.ignored += 1
+            continue
+        if row.get("theta_before") is None:
+            result.rejected.append(
+                Rejection(index, "theta_before is required (see chain_theta_before)")
+            )
+            continue
+        if not row.get("turn_id"):
+            result.rejected.append(
+                Rejection(index, "turn_id is required: without it observations of one concept "
+                "in one session would overwrite each other")
+            )
+            continue
+        base = {
+            "candidate_id": str(row["candidate_id"]),
+            "session_id": str(row["session_id"]),
+            "turn_id": str(row["turn_id"]),
+            "claim_kind": "mastery_delta",
+            "evidence": row.get("evidence") or [],
+            "versions": _m04_versions(row),
+            "computed_at": str(row["observed_at"]) if row.get("observed_at") else None,
+        }
+        entries.append({**base, "claim_key": concept,
+                        "value": theta_after - float(row["theta_before"])})
+        entries.append({**base, "claim_key": f"{concept}.se", "value": se_after})
+        origin += [index, index]
+
+    return _ingest(
+        db,
+        entries,
+        kind="mastery_delta",
+        namespace=M04_NAMESPACE,
+        stale=_older_than_current,
         result=result,
         index_of=lambda i: origin[i],
     )
