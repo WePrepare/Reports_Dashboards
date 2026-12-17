@@ -13,7 +13,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "httpx>=0.27",
     # Shared platform foundation, pinned by tag on purpose (same rule as M13).
-    "ai-core @ git+https://github.com/WePrepare/Platform_Core@v0.43.2#subdirectory=python",
+    "ai-core @ git+https://github.com/WePrepare/Platform_Core@v0.46.1#subdirectory=python",
 ]
 
 [project.optional-dependencies]
