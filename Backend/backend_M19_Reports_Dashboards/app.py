@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from ai_core.db import create_all
+from ai_core.signed_identity import install_from_env
 from fastapi import FastAPI
 
 from . import ledger as _ledger  # noqa: F401 - installs the ORM append-only guard
@@ -20,6 +21,10 @@ from .router import router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # With IDENTITY_SECRET set (the shell's), only the shell's signed X-Identity names
+    # a caller; X-Role and X-Candidate-Id no longer do (FINDINGS B2). A deployment sets
+    # AI_REQUIRE_SIGNED_IDENTITY=1 so a missing secret stops the boot, here, loudly.
+    install_from_env()
     create_all()
     yield
 
