@@ -197,6 +197,25 @@ def backfill_m13(req: BackfillRequest, db: Session = Depends(get_session)) -> di
         raise HTTPException(status_code=502, detail=f"M13 unavailable: {exc}") from exc
 
 
+@router.delete("/ledger/candidate/{candidate_id}", tags=["rights"])
+def erase_student(
+    candidate_id: str,
+    db: Session = Depends(get_session),
+    principal: Principal | None = Depends(enforce_access),
+) -> dict[str, int]:
+    """The platform's erase convention: every ledger entry about one student goes.
+
+    The student or an admin asks for it. Nothing stored is not an error.
+    """
+    if principal is None:
+        raise HTTPException(status_code=403, detail="Sign in to delete your data.")
+    try:
+        cid = uuid.UUID(candidate_id)
+    except ValueError:
+        return {"deleted": 0}  # every id in the ledger is a UUID, so there is nothing here
+    return {"deleted": ledger.erase_candidate(db, cid)}
+
+
 @router.get("/ledger/{session_id}", response_model=list[LedgerEntryOut])
 def read_session(
     session_id: uuid.UUID,

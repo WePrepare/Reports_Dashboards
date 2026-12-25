@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 import httpx
 from ai_core.evidence import sha256_hex
 from ai_core.guard import identity_headers
+from ai_core.service import headers as service_headers
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -704,7 +705,7 @@ def fetch_m06_report(
     owns = client is None
     client = client or httpx.Client(timeout=10.0)
     try:
-        response = client.get(url, headers=identity_headers(candidate_id))
+        response = client.get(url, headers=_call_headers(candidate_id))
         response.raise_for_status()
         return response.json()
     finally:
@@ -733,14 +734,25 @@ BANDS = frozenset(
 _EVIDENCE_FIELDS = ("kind", "t_start_ms", "t_end_ms", "description", "artifact_uri")
 
 
+def _call_headers(candidate_id: uuid.UUID) -> dict[str, str]:
+    """Whom the call is about, and that a platform service is making it.
+
+    With signed identities on, a module believes the first only beside the
+    second; either alone is refused.
+    """
+    return {**identity_headers(candidate_id), **service_headers()}
+
+
 def _latest_appeal_status(signal_id: str, appeals: list[dict]) -> str | None:
     """The newest appeal covering this signal, so a flag always travels with it.
+
+    M18 files one appeal per flag and names it `signal_id`.
 
     M18 §8: a reviewer must not be able to see a flag without also seeing
     whether the student contested it. The ledger keeps them in one entry so no
     reader can have one without the other.
     """
-    covering = [a for a in appeals if signal_id in {str(i) for i in a.get("signal_ids") or []}]
+    covering = [a for a in appeals if str(a.get("signal_id")) == signal_id]
     if not covering:
         return None
     covering.sort(key=lambda a: str(a.get("submitted_at") or ""))
@@ -897,7 +909,7 @@ def fetch_m13_entries(
     owns = client is None
     client = client or httpx.Client(timeout=5.0)
     try:
-        response = client.get(url, headers=identity_headers(candidate_id))
+        response = client.get(url, headers=_call_headers(candidate_id))
         response.raise_for_status()
         return response.json().get("m19_ledger") or []
     finally:
