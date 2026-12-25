@@ -77,7 +77,7 @@ def test_integrity_and_scores_in_one_session_stay_apart(db, store) -> None:
 def test_appeal_status_travels_with_the_flag(db) -> None:
     integ = session()
     sid = integ["signals"][0]["id"]
-    appeals = [{"signal_ids": [sid], "status": "pending", "submitted_at": "2026-12-11T10:00:00"}]
+    appeals = [{"signal_id": sid, "status": "pending", "submitted_at": "2026-12-11T10:00:00"}]
     adapters.ingest_m18(db, integ, candidate_id=CAND, appeals=appeals)
     row = got(db, integ)[f"focus_loss/{sid}"]
     assert row.meta["appeal_status"] == "pending"
@@ -89,7 +89,7 @@ def test_resolution_change_supersedes_and_keeps_history(db) -> None:
     adapters.ingest_m18(db, integ, candidate_id=CAND)
     sig["resolution"] = "dismissed"
     integ["band"] = "clean"
-    appeals = [{"signal_ids": [sig["id"]], "status": "dismissed"}]
+    appeals = [{"signal_id": sig["id"], "status": "dismissed"}]
     r = adapters.ingest_m18(db, integ, candidate_id=CAND, appeals=appeals)
     assert (r.superseded, r.appended) == (2, 0)
     rows = got(db, integ)
@@ -174,3 +174,13 @@ def test_route_is_service_only_and_student_reads_only_by_naming_the_kind(
     assert client.get(f"/v1/ledger/{sid}", headers=me).status_code == 404
     named = client.get(f"/v1/ledger/{sid}?claim_kind=integrity_signal", headers=me)
     assert named.status_code == 200 and len(named.json()) == 2
+
+
+def test_an_appeal_shows_only_on_the_flag_it_contests(db) -> None:
+    integ = session([signal(), signal()])
+    contested, other = (s["id"] for s in integ["signals"])
+    appeals = [{"signal_id": contested, "status": "pending"}]
+    adapters.ingest_m18(db, integ, candidate_id=CAND, appeals=appeals)
+    rows = got(db, integ)
+    assert rows[f"focus_loss/{contested}"].meta["appeal_status"] == "pending"
+    assert rows[f"focus_loss/{other}"].meta["appeal_status"] is None

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import uuid
+
+import httpx
+from ai_core.guard import identity_headers
 from ai_core.service import headers as service_headers
 from ai_core.testing import assert_service_only
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
-from backend_M19_Reports_Dashboards import ledger
+from backend_M19_Reports_Dashboards import adapters, ledger
 from backend_M19_Reports_Dashboards.app import app
 
 from .conftest import DictStore, make_entry
@@ -95,3 +99,43 @@ def test_changed_artifact_is_unavailable_not_quoted(
     r = client.get(f"/v1/ledger/entry/{row.id}/evidence", headers=as_student(e.candidate_id))
     [ev] = r.json()
     assert ev["state"] == "unavailable" and ev["quote"] is None
+
+
+def test_a_student_can_erase_their_own_entries_and_nobody_elses(
+    client: TestClient, db: Session, store: DictStore
+) -> None:
+    mine, theirs = make_entry(store), make_entry(store)
+    ledger.append(db, mine)
+    ledger.append(db, theirs)
+    url = f"/v1/ledger/candidate/{mine.candidate_id}"
+    assert client.delete(url).status_code == 403
+    assert client.delete(url, headers=as_student(theirs.candidate_id)).status_code == 403
+    officer = {"X-Role": "placement_officer", "X-Candidate-Id": "officer-1"}
+    assert client.delete(url, headers=officer).status_code == 403
+    assert len(ledger.for_session(db, mine.session_id)) == 1
+
+    r = client.delete(url, headers=as_student(mine.candidate_id))
+    assert (r.status_code, r.json()) == (200, {"deleted": 1})
+    assert ledger.for_session(db, mine.session_id) == []
+    assert len(ledger.for_session(db, theirs.session_id)) == 1
+    # Asking again, or asking when there was never anything, is not an error.
+    assert client.delete(url, headers=as_student(mine.candidate_id)).json() == {"deleted": 0}
+    named = "/v1/ledger/candidate/asha"
+    assert client.delete(named, headers=as_student("asha")).json() == {"deleted": 0}
+
+
+def test_calls_about_a_student_name_them_and_the_service() -> None:
+    cid = uuid.uuid4()
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={"m19_ledger": []})
+
+    with httpx.Client(transport=httpx.MockTransport(answer)) as http:
+        adapters.fetch_m13_entries(uuid.uuid4(), cid, base_url="http://m13", client=http)
+        adapters.fetch_m06_report(uuid.uuid4(), cid, base_url="http://m06", client=http)
+    for request in sent:
+        for name, value in {**identity_headers(cid), **service_headers()}.items():
+            assert request.headers[name] == value
+    assert len(sent) == 2
